@@ -2,9 +2,12 @@
 """06_lnl.py — LiteNetLib (FateSystem jackpot) packet builder, listener, replayer.
 
 Offsets derive from LiteNetLib source: property = byte0 & 0x1F, connection number =
-bits 5-6, fragment = bit 7. Base header 1; Channeled 4 (seq u16 LE, channel);
-ConnectRequest 18 (ProtocolId i32 LE @1 = 13, time i64 @5, peer id i32 @13,
-addr len @17, SocketAddress, app data); Disconnect header+8; Unconnected = 1 byte.
+bits 5-6, fragment = bit 7. Base header 1; Channeled 4 (seq u16 LE, channel), plus a
+6-byte fragment header (id/part/total, u16 LE each) when bit 7 is set; ConnectRequest
+18 (ProtocolId i32 LE @1 = 13, DateTime.UtcNow.Ticks i64 @5, peer id i32 @13,
+addr len @17, SocketAddress, app data); Disconnect header+8 (ticks); Unconnected = 1.
+NetDataWriter.Put(string) prefixes UTF-8 with a u16 byte count that includes a
+trailing NUL (NetDataWriter.Put: Put((ushort)(size + 1))); GetString reads size-1.
 See APPENDIX A of the design doc.
 
 CLI:
@@ -12,12 +15,13 @@ CLI:
   python3 06_lnl.py listen --port 9999 [--proto 13] [--hex]
   python3 06_lnl.py unconnected --target 10.0.0.50:9050 --text hello
   python3 06_lnl.py replay cap.bin --target 10.0.0.50:9050 [--count 1] [--hex]
-  python3 06_lnl.py connect --target 10.0.0.50:9050 --key SECRET [--time-ms N]
+  python3 06_lnl.py connect --target 10.0.0.50:9050 --key SECRET [--time-ticks N]
   python3 06_lnl.py disconnect --target 10.0.0.50:9050
 """
 import argparse, os, socket, struct, sys, time
 
 PROTO_ID = 13
+TICKS_EPOCH = 621_355_968_000_000_000  # .NET ticks at 1970-01-01 (100 ns units)
 UNRELIABLE, CHANNELED, RELIABLE_MERGED, ACK, PING, PONG = 0, 1, 2, 3, 4, 5
 CONNECT_REQUEST, CONNECT_ACCEPT, DISCONNECT, UNCONNECTED = 6, 7, 8, 9
 MTU_CHECK, MTU_OK, BROADCAST, MERGED = 10, 11, 12, 13
@@ -54,21 +58,39 @@ def _sockaddr(ip: str, port: int) -> bytes:
     return struct.pack("<H", fam) + struct.pack("!H", port) + packed + b"\x00" * 8
 
 
-def build_connect_request(ip: str, port: int, key: str, when_ms: int | None = None,
+def _now_ticks() -> int:
+    return TICKS_EPOCH + time.time_ns() // 100
+
+
+def _put_string(s: str) -> bytes:
+    """NetDataWriter.Put(string): u16 byte count incl. trailing NUL, UTF-8, NUL."""
+    kb = s.encode("utf-8")
+    if len(kb) > 0xFFFE:
+        raise ValueError("string too long")
+    return struct.pack("<H", len(kb) + 1) + kb + b"\x00"
+
+
+def build_connect_request(ip: str, port: int, key: str, when_ticks: int | None = None,
                           peer_id: int = 1, conn: int = 0) -> bytes:
-    t = int(when_ms if when_ms is not None else time.time_ns() // 1_000_000)
+    t = int(when_ticks if when_ticks is not None else _now_ticks())
     addr = _sockaddr(ip, port)
-    kb = key.encode("utf-8")
-    if len(kb) > 255:
-        raise ValueError("key too long")
     return (_hdr(CONNECT_REQUEST, conn) + struct.pack("<I", PROTO_ID)
             + struct.pack("<q", t) + struct.pack("<i", peer_id)
-            + bytes([len(addr)]) + addr + bytes([len(kb)]) + kb)
+            + bytes([len(addr)]) + addr + _put_string(key))
 
 
-def build_disconnect(when_ms: int | None = None, conn: int = 0) -> bytes:
-    t = int(when_ms if when_ms is not None else time.time_ns() // 1_000_000)
+def build_disconnect(when_ticks: int | None = None, conn: int = 0) -> bytes:
+    t = int(when_ticks if when_ticks is not None else _now_ticks())
     return _hdr(DISCONNECT, conn) + struct.pack("<q", t)
+
+
+def build_fragment(frag_id: int, part: int, total: int, seq: int, channel: int,
+                   payload: bytes, conn: int = 0, prop: int = CHANNELED) -> bytes:
+    """Channeled packet with the 0x80 fragment bit and 6-byte id/part/total header."""
+    return (_hdr(prop, conn, frag=True)
+            + struct.pack("<HB", seq & 0xFFFF, channel & 0xFF)
+            + struct.pack("<HHH", frag_id & 0xFFFF, part & 0xFFFF, total & 0xFFFF)
+            + payload)
 
 
 def parse(data: bytes) -> dict:
@@ -83,14 +105,21 @@ def parse(data: bytes) -> dict:
             raise ValueError("short channeled header")
         out["seq"] = struct.unpack_from("<H", data, 1)[0]
         out["channel"] = data[3]
-        out["payload"] = data[4:]
+        off = 4
+        if out["frag"]:
+            if len(data) < off + 6:
+                raise ValueError("short fragment header")
+            out["frag_id"], out["frag_part"], out["frag_total"] = struct.unpack_from(
+                "<HHH", data, off)
+            off += 6
+        out["payload"] = data[off:]
     elif prop == UNCONNECTED or prop == BROADCAST:
         out["payload"] = data[1:]
     elif prop == CONNECT_REQUEST:
         if len(data) < 18:
             raise ValueError("short connect request")
         out["protocol"] = struct.unpack_from("<I", data, 1)[0]
-        out["time_ms"] = struct.unpack_from("<q", data, 5)[0]
+        out["time_ticks"] = struct.unpack_from("<q", data, 5)[0]
         out["peer_id"] = struct.unpack_from("<i", data, 13)[0]
         alen = data[17]
         out["addr_len"] = alen
@@ -100,10 +129,15 @@ def parse(data: bytes) -> dict:
         else:
             out["addr"] = b""
             rest = data[18:]
-        out["key_len"] = rest[0] if rest else 0
-        out["key"] = rest[1:1 + out["key_len"]]
+        if len(rest) >= 2:
+            out["key_len"] = struct.unpack_from("<H", rest, 0)[0]
+            kb = rest[2:2 + out["key_len"]]
+            out["key"] = kb[:-1] if kb.endswith(b"\x00") else kb
+        else:
+            out["key_len"] = 0
+            out["key"] = b""
     elif prop == DISCONNECT:
-        out["time_ms"] = struct.unpack_from("<q", data, 1)[0] if len(data) >= 9 else 0
+        out["time_ticks"] = struct.unpack_from("<q", data, 1)[0] if len(data) >= 9 else 0
     else:
         out["payload"] = data[1:]
     return out
@@ -116,6 +150,9 @@ def hexdump(b: bytes, limit: int = 96) -> str:
 
 def addr_tuple(s: str):
     host, _, port = s.partition(":")
+    if not host or not port:
+        raise ValueError(f"target must be HOST:PORT, got {s!r}")
+    return host, int(port)
 
 
 def selftest() -> int:
@@ -133,16 +170,18 @@ def selftest() -> int:
     b = build_broadcast(b"X", conn=2)
     ok(b[0] == (BROADCAST | (2 << 5)), "broadcast property/conn bits")
 
-    cr = build_connect_request("10.1.2.3", 9050, "KEY", when_ms=1234, peer_id=7)
+    cr = build_connect_request("10.1.2.3", 9050, "KEY", when_ticks=1234, peer_id=7)
     ok(cr[0] == CONNECT_REQUEST, "connect request property byte")
     ok(struct.unpack_from("<I", cr, 1)[0] == PROTO_ID, "protocol id LE @1")
-    ok(struct.unpack_from("<q", cr, 5)[0] == 1234, "time i64 LE @5")
+    ok(struct.unpack_from("<q", cr, 5)[0] == 1234, "ticks i64 LE @5")
     ok(struct.unpack_from("<i", cr, 13)[0] == 7, "peer id i32 LE @13")
     ok(cr[17] == 16, "address length @17")
+    ok(cr[34:36] == b"\x04\x00", "key u16 length incl. NUL @34")
+    ok(cr[36:40] == b"KEY\x00", "key bytes + NUL @36")
     p = parse(cr)
     ok(p["addr"][:2] == b"\x02\x00", "sockaddr family LE")
     ok(struct.unpack("!H", p["addr"][2:4])[0] == 9050, "sockaddr port BE")
-    ok(p["key"] == b"KEY", "key roundtrip")
+    ok(p["key"] == b"KEY" and p["time_ticks"] == 1234, "key/ticks roundtrip")
     ok(p["conn"] == 0 and p["frag"] is False, "connect conn/frag clear")
 
     ch = build_channeled(0xBEEF, 3, b"DATA", conn=1, prop=RELIABLE_MERGED)
@@ -152,9 +191,14 @@ def selftest() -> int:
        "channeled roundtrip")
 
     fr = _hdr(CHANNELED, 0, frag=True)
-    ok(parse(fr + struct.pack("<HB", 1, 0))["frag"] is True, "fragment bit")
+    ok(parse(fr + struct.pack("<HBHHH", 1, 0, 9, 0, 1))["frag"] is True, "fragment bit")
 
-    d = build_disconnect(when_ms=55)
+    f = build_fragment(0x1234, 1, 3, 0xBEEF, 2, b"FRAGDATA")
+    pf = parse(f)
+    ok((pf["frag"], pf["frag_id"], pf["frag_part"], pf["frag_total"], pf["payload"])
+       == (True, 0x1234, 1, 3, b"FRAGDATA"), "fragment header roundtrip")
+
+    d = build_disconnect(when_ticks=55)
     ok(d[0] == DISCONNECT and struct.unpack_from("<q", d, 1)[0] == 55, "disconnect layout")
 
     print(f"\n{'ALL PASS' if fails == 0 else f'{fails} FAILURES'}")
@@ -179,6 +223,8 @@ def cmd_listen(a) -> int:
             extra = ""
             if p["property"] == CONNECT_REQUEST:
                 extra = f" pid={p.get('protocol')} peer={p.get('peer_id')} key={p.get('key')!r}"
+            if "frag_id" in p:
+                extra += f" frag={p['frag_id']}/{p['frag_part']}/{p['frag_total']}"
             print(f"[{peer[0]}:{peer[1]}] {len(data)}b prop={p['name']} conn={p['conn']}"
                   f" frag={p['frag']}{extra} {hexdump(data) if a.hex else ''}")
     except KeyboardInterrupt:
@@ -232,14 +278,14 @@ def main() -> int:
     cp = sub.add_parser("connect")
     cp.add_argument("--target", required=True)
     cp.add_argument("--key", required=True)
-    cp.add_argument("--time-ms", type=int, default=None)
+    cp.add_argument("--time-ticks", type=int, default=None)
     cp.add_argument("--peer-id", type=int, default=1)
     cp.add_argument("--conn", type=int, default=0)
     cp.add_argument("--count", type=int, default=1)
     cp.add_argument("--delay", type=float, default=0.5)
     cp.add_argument("--hex", action="store_true")
     cp.set_defaults(fn=lambda a: _send(a.target, build_connect_request(
-        *addr_tuple(a.target), a.key, a.time_ms, a.peer_id, a.conn),
+        *addr_tuple(a.target), a.key, a.time_ticks, a.peer_id, a.conn),
         a.count, a.delay, a.hex))
 
     dp = sub.add_parser("disconnect")
@@ -258,4 +304,3 @@ def main() -> int:
 if __name__ == "__main__":
     sys.exit(main())
 
-    return host, int(port)

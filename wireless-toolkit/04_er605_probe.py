@@ -9,7 +9,8 @@ Usage:
 Probes are GETs plus optional login POSTs; the only state is the session cookie.
 Works against the LAN portal or a WAN-exposed portal. Never changes config.
 """
-import argparse, http.cookiejar, re, socket, ssl, sys, urllib.parse, urllib.request
+import argparse, http.cookiejar, re, socket, ssl, sys
+import urllib.error, urllib.parse, urllib.request
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) er605-probe/1.0"
 PATHS = ["/", "/cgi-bin/luci/", "/web/", "/login.html", "/cgi-bin/luci/admin/status"]

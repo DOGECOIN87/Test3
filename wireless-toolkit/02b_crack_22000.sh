@@ -35,15 +35,16 @@ else
 fi
 
 run() { hashcat -m 22000 --potfile-path "$POT" --quiet "$@" || true; }
+show() { hashcat -m 22000 --potfile-path "$POT" --show "$HASH" | tee out/cracked.txt | head || true; }
 
 say "stage 1: dictionary + best64"
 run -a 0 -r "$RULES/best64.rule" "$HASH" "$WORDS"
-hashcat -m 22000 --potfile-path "$POT" --show "$HASH" | tee out/cracked.txt | head
+show
 
 if [[ -n "$TOKEN" && ! -s out/cracked.txt ]]; then
   say "stage 2: venue mutations"
   run -a 0 -r "$RULES/dive.rule" "$HASH" out/venue-words.txt
-  hashcat -m 22000 --potfile-path "$POT" --show "$HASH" | tee out/cracked.txt | head
+  show
 fi
 
 if [[ ! -s out/cracked.txt ]]; then
@@ -53,7 +54,7 @@ if [[ ! -s out/cracked.txt ]]; then
   if [[ -n "$TOKEN" ]]; then
     run -a 3 "$HASH" "${TOKEN}?d?d?d?d"
   fi
-  hashcat -m 22000 --potfile-path "$POT" --show "$HASH" | tee out/cracked.txt | head
+  show
 fi
 
 if [[ -s out/cracked.txt ]]; then
