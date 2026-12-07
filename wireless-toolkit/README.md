@@ -1,7 +1,7 @@
 # Wireless toolkit — Banilla RMS/CMS design
 
 Companion to `../Wireless Attack Design - Banilla RMS_CMS (Wi-Fi Only).md`.
-Linux/Kali, Python 3.9+, bash. Install (Debian/Kali):
+Linux/Kali, Python 3.10+, bash. Install (Debian/Kali):
 
 ```bash
 sudo apt install hcxdumptool hcxtools hashcat aircrack-ng hostapd-mana \
